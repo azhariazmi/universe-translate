@@ -9,6 +9,7 @@ on:
       - '**.kts'
       - 'gradle/**'
       - 'app/**'
+      - '*.zip'
       - '.github/workflows/**'
 
 permissions:
@@ -20,6 +21,14 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
+      - name: Extract uploaded Android project ZIP
+        run: |
+          ZIP_FILE="universal-dec-21-2026-11-02-37-pm.zip"
+          test -f "$ZIP_FILE"
+          unzip -o "$ZIP_FILE" -d .
+          test -f settings.gradle.kts
+          test -f app/build.gradle.kts
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
