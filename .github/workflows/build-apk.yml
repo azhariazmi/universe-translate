@@ -30,12 +30,88 @@ jobs:
           test -f settings.gradle.kts
           test -f app/build.gradle.kts
 
+      - name: Inject Firebase App Check debug-token support
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          gradle = Path("app/build.gradle.kts")
+          text = gradle.read_text()
+          marker = '    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"'
+          addition = marker + "\n\n    // CI-provided Firebase App Check debug token.\n    val appCheckDebugToken = System.getenv(\"FIREBASE_APPCHECK_DEBUG_TOKEN\").orEmpty()\n    buildConfigField(\"String\", \"FIREBASE_APPCHECK_DEBUG_TOKEN\", \"\\\"$appCheckDebugToken\\\"\")"
+          if marker not in text:
+              raise SystemExit("Could not find app buildConfig insertion point")
+          gradle.write_text(text.replace(marker, addition, 1))
+
+          helper = Path("app/src/main/java/com/example/data/AppCheckHelper.kt")
+          helper.write_text(r'''package com.example.data
+
+          import android.content.Context
+          import android.content.Intent
+          import android.util.Log
+          import com.example.BuildConfig
+          import com.google.firebase.FirebaseApp
+          import com.google.firebase.appcheck.FirebaseAppCheck
+          import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+          import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+
+          private const val TAG = "AppCheckInit"
+          private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
+          private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
+          private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+          private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+
+          fun configureAppCheck(context: Context, intent: Intent?) {
+              try {
+                  if (FirebaseApp.getApps(context).isEmpty()) FirebaseApp.initializeApp(context)
+
+                  if (BuildConfig.DEBUG) {
+                      val configuredToken = BuildConfig.FIREBASE_APPCHECK_DEBUG_TOKEN
+                      val debugToken = configuredToken.takeIf { it.isNotBlank() }
+                          ?: intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
+
+                      if (!debugToken.isNullOrBlank()) {
+                          val persistenceKey = FirebaseApp.getInstance().persistenceKey
+                          val prefs = context.getSharedPreferences(
+                              "$DEBUG_STORE_PREFIX$persistenceKey", Context.MODE_PRIVATE
+                          )
+                          check(prefs.edit().putString(DEBUG_SECRET_KEY, debugToken).commit()) {
+                              "Unable to persist Firebase App Check debug token"
+                          }
+                          Log.d(TAG, "Firebase App Check debug token configured.")
+                      } else {
+                          Log.e(TAG, "Missing FIREBASE_APPCHECK_DEBUG_TOKEN GitHub Actions secret.")
+                      }
+
+                      FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                          DebugAppCheckProviderFactory.getInstance()
+                      )
+                      Log.d(TAG, "Debug App Check provider installed.")
+                  } else {
+                      val resId = context.resources.getIdentifier(
+                          RECAPTCHA_SITE_KEY_RES, "string", context.packageName
+                      )
+                      if (resId != 0) {
+                          val siteKey = context.getString(resId)
+                          if (siteKey.isNotBlank()) {
+                              FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                                  RecaptchaAppCheckProviderFactory.getInstance(siteKey)
+                              )
+                          } else Log.e(TAG, "recaptcha_site_key is blank.")
+                      } else Log.e(TAG, "recaptcha_site_key resource not found.")
+                  }
+              } catch (e: Exception) {
+                  Log.e(TAG, "Failed to initialize Firebase App Check", e)
+              }
+          }
+          ''')
+          PY
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-
 
       - name: Install Android SDK 37
         run: |
@@ -61,7 +137,14 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000
 
       - name: Build debug APK
-        run: gradle --no-daemon :app:assembleDebug
+        env:
+          FIREBASE_APPCHECK_DEBUG_TOKEN: ${{ secrets.FIREBASE_APPCHECK_DEBUG_TOKEN }}
+        run: |
+          if [ -z "$FIREBASE_APPCHECK_DEBUG_TOKEN" ]; then
+            echo "::error::Add repository secret FIREBASE_APPCHECK_DEBUG_TOKEN before building."
+            exit 1
+          fi
+          gradle --no-daemon :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
